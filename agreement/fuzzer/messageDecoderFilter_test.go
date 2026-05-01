@@ -76,7 +76,7 @@ type (
 		OriginalPeriod   period         `codec:"oper"`
 		OriginalProposer basics.Address `codec:"oprop"`
 		EntryDigest      crypto.Digest  `codec:"dig"`
-		EncodingDigest   crypto.Digest  `coded:"encdig"`
+		EncodingDigest   crypto.Digest  `codec:"encdig"`
 	}
 	// unauthenticatedBundle is a bundle which has not yet been verified.
 	unauthenticatedBundle struct {

@@ -127,9 +127,9 @@ func (n *MessageDelayFilter) SetUpstreamFilter(f UpstreamFilter) {
 
 func (n *MessageDelayFilter) CreateFilter(nodeID int, fuzzer *Fuzzer) NetworkFilter {
 	networkFilter := MessageDelayFilter{
-		nodeID:                 nodeID,
-		upStreamTickDelay:      n.upStreamTickDelay,
-		downStreamMessageQueue: n.downStreamMessageQueue,
+		nodeID:              nodeID,
+		upStreamTickDelay:   n.upStreamTickDelay,
+		downStreamTickDelay: n.downStreamTickDelay,
 	}
 	networkFilter.Init()
 	return &networkFilter

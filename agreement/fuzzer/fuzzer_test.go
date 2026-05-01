@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"sort"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -42,56 +43,69 @@ import (
 
 // Fuzzer is a container for the entire network stack across all the nodes.
 type Fuzzer struct {
-	nodesCount       int
-	networkName      string
-	wallClock        int32
-	agreements       []*agreement.Service
-	facades          []*NetworkFacade
-	clocks           []timers.Clock[agreement.TimeoutType]
-	disconnected     [][]bool
-	crashAccessors   []db.Accessor
-	router           *Router
-	log              logging.Logger
-	accounts         []account.Participation
-	balances         map[basics.Address]basics.AccountData
-	accountAccessors []db.Accessor
-	ledgers          []*testLedger
-	tickGranularity  time.Duration
-	disconnectMu     deadlock.Mutex
-	accelerateClock  bool
-	blockValidator   agreement.BlockValidator
-	agreementParams  []agreement.Parameters
-	disableTraces    bool
+	nodesCount               int
+	networkName              string
+	wallClock                int32
+	agreements               []*agreement.Service
+	facades                  []*NetworkFacade
+	clocks                   []timers.Clock[agreement.TimeoutType]
+	disconnected             [][]bool
+	crashAccessors           []db.Accessor
+	router                   *Router
+	log                      logging.Logger
+	accounts                 []account.Participation
+	balances                 map[basics.Address]basics.AccountData
+	accountAccessors         []db.Accessor
+	ledgers                  []*testLedger
+	tickGranularity          time.Duration
+	disconnectMu             deadlock.Mutex
+	accelerateClock          bool
+	disableClockAcceleration bool
+	blockValidator           agreement.BlockValidator
+	agreementParams          []agreement.Parameters
+	disableTraces            bool
 }
 
 type FuzzerConfig struct {
-	FuzzerName    string
-	NodesCount    int
-	OnlineNodes   []bool
-	Filters       []NetworkFilterFactory
-	LogLevel      logging.Level
-	DisableTraces bool
+	FuzzerName               string
+	NodesCount               int
+	OnlineNodes              []bool
+	Filters                  []NetworkFilterFactory
+	LogLevel                 logging.Level
+	DisableTraces            bool
+	DisableClockAcceleration bool
+}
+
+func filtersDisableClockAcceleration(filters []NetworkFilterFactory) bool {
+	for _, filter := range filters {
+		disabler, ok := filter.(clockAccelerationDisabler)
+		if ok && disabler.DisableClockAcceleration() {
+			return true
+		}
+	}
+	return false
 }
 
 // MakeFuzzer creates a fuzzer object with nodesCount nodes.
 func MakeFuzzer(config FuzzerConfig) *Fuzzer {
 	n := &Fuzzer{
-		nodesCount:       config.NodesCount,
-		networkName:      config.FuzzerName,
-		agreements:       make([]*agreement.Service, config.NodesCount),
-		facades:          make([]*NetworkFacade, config.NodesCount),
-		clocks:           make([]timers.Clock[agreement.TimeoutType], config.NodesCount),
-		disconnected:     make([][]bool, config.NodesCount),
-		crashAccessors:   make([]db.Accessor, config.NodesCount),
-		accounts:         make([]account.Participation, config.NodesCount),
-		balances:         make(map[basics.Address]basics.AccountData),
-		accountAccessors: make([]db.Accessor, config.NodesCount),
-		ledgers:          make([]*testLedger, config.NodesCount),
-		agreementParams:  make([]agreement.Parameters, config.NodesCount),
-		tickGranularity:  time.Millisecond * 300,
-		accelerateClock:  true,
-		blockValidator:   testBlockValidator{},
-		disableTraces:    config.DisableTraces,
+		nodesCount:               config.NodesCount,
+		networkName:              config.FuzzerName,
+		agreements:               make([]*agreement.Service, config.NodesCount),
+		facades:                  make([]*NetworkFacade, config.NodesCount),
+		clocks:                   make([]timers.Clock[agreement.TimeoutType], config.NodesCount),
+		disconnected:             make([][]bool, config.NodesCount),
+		crashAccessors:           make([]db.Accessor, config.NodesCount),
+		accounts:                 make([]account.Participation, config.NodesCount),
+		balances:                 make(map[basics.Address]basics.AccountData),
+		accountAccessors:         make([]db.Accessor, config.NodesCount),
+		ledgers:                  make([]*testLedger, config.NodesCount),
+		agreementParams:          make([]agreement.Parameters, config.NodesCount),
+		tickGranularity:          time.Millisecond * 300,
+		accelerateClock:          !config.DisableClockAcceleration && !filtersDisableClockAcceleration(config.Filters),
+		disableClockAcceleration: config.DisableClockAcceleration,
+		blockValidator:           testBlockValidator{},
+		disableTraces:            config.DisableTraces,
 	}
 
 	n.router = MakeRouter(n)
@@ -404,6 +418,23 @@ type RunResult struct {
 	PreRecoveryLowRound, PreRecoveryHighRound   basics.Round
 	PostRecoveryLowRound, PostRecoveryHighRound basics.Round
 	NetworkStalled                              bool
+	BenignPreRecoveryLowRound                   basics.Round
+	BenignPreRecoveryHighRound                  basics.Round
+	BenignPostRecoveryLowRound                  basics.Round
+	BenignPostRecoveryHighRound                 basics.Round
+	BenignExpectedHighRound                     basics.Round
+	BenignExpectedCommittedRounds               uint64
+	BenignBaselineStalled                       bool
+	PreRecoveryRoundStats                       RoundAgreementStats
+	PostRecoveryRoundStats                      RoundAgreementStats
+}
+
+type RoundAgreementStats struct {
+	InspectedRounds    []basics.Round
+	NoAgreementRounds  []basics.Round
+	MissingRounds      []basics.Round
+	ConflictingRounds  []basics.Round
+	ConflictingDigests map[basics.Round][]string
 }
 
 func (n *Fuzzer) pushDownstreamMessage(newMsg context.CancelFunc) bool {
@@ -542,6 +573,7 @@ func (n *Fuzzer) Run(trialTicks, recoveryTicks, inactivityTicks int) (bool, *Run
 
 	// check the round.
 	runResult.PreRecoveryLowRound, runResult.PreRecoveryHighRound = n.CheckRounds()
+	runResult.PreRecoveryRoundStats = n.RoundAgreementStats()
 
 	if recoveryTicks == 0 {
 		return true, &runResult
@@ -549,6 +581,9 @@ func (n *Fuzzer) Run(trialTicks, recoveryTicks, inactivityTicks int) (bool, *Run
 
 	n.StartCatchingUp(-1)
 	n.RemoveFilters()
+	if !n.disableClockAcceleration {
+		n.accelerateClock = true
+	}
 
 	// perform the recovery phase
 	if !n.runLoop(recoveryTicks, inactivityTicks, &runResult) {
@@ -571,7 +606,63 @@ func (n *Fuzzer) Run(trialTicks, recoveryTicks, inactivityTicks int) (bool, *Run
 
 	// check the round.
 	runResult.PostRecoveryLowRound, runResult.PostRecoveryHighRound = n.CheckRounds()
+	runResult.PostRecoveryRoundStats = n.RoundAgreementStats()
 	return runResult.PostRecoveryLowRound == runResult.PostRecoveryHighRound, &runResult
+}
+
+func (n *Fuzzer) RoundAgreementStats() RoundAgreementStats {
+	highRound := basics.Round(0)
+	for _, l := range n.ledgers {
+		if nextRound := l.NextRound(); nextRound > highRound {
+			highRound = nextRound
+		}
+	}
+
+	stats := RoundAgreementStats{
+		ConflictingDigests: make(map[basics.Round][]string),
+	}
+	if highRound <= 1 {
+		return stats
+	}
+
+	for round := basics.Round(1); round < highRound; round++ {
+		stats.InspectedRounds = append(stats.InspectedRounds, round)
+
+		digestSet := make(map[string]struct{})
+		missingRound := false
+		for _, ledger := range n.ledgers {
+			if ledger.NextRound() <= round {
+				missingRound = true
+				continue
+			}
+			ledger.mu.Lock()
+			entry, ok := ledger.entries[round]
+			ledger.mu.Unlock()
+			if !ok {
+				missingRound = true
+				continue
+			}
+			digestSet[entry.Digest().String()] = struct{}{}
+		}
+
+		if missingRound {
+			stats.MissingRounds = append(stats.MissingRounds, round)
+			stats.NoAgreementRounds = append(stats.NoAgreementRounds, round)
+		}
+		if len(digestSet) > 1 {
+			stats.ConflictingRounds = append(stats.ConflictingRounds, round)
+			if !missingRound {
+				stats.NoAgreementRounds = append(stats.NoAgreementRounds, round)
+			}
+			digests := make([]string, 0, len(digestSet))
+			for digest := range digestSet {
+				digests = append(digests, digest)
+			}
+			sort.Strings(digests)
+			stats.ConflictingDigests[round] = digests
+		}
+	}
+	return stats
 }
 
 func (n *Fuzzer) CrashNode(nodeID int) {

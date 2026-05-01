@@ -51,4 +51,8 @@ type NetworkFilterFactory interface {
 	Unmarshal([]byte) NetworkFilterFactory
 }
 
+type clockAccelerationDisabler interface {
+	DisableClockAcceleration() bool
+}
+
 var registeredFilterFactories = []NetworkFilterFactory{}
